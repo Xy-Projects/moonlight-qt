@@ -10,6 +10,17 @@
 #include <QThreadPool>
 #include <QCoreApplication>
 #include <QRandomGenerator>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QUrl>
+#include <QEventLoop>
+#include <QHostInfo>
+#include <QRegularExpression>
+#include <utility>
 
 #define SER_HOSTS "hosts"
 #define SER_HOSTS_BACKUP "hostsbackup"
@@ -43,7 +54,7 @@ private:
         NvComputer newState(http, serverInfo);
 
         // Ensure the machine that responded is the one we intended to contact
-        if (m_Computer->uuid != newState.uuid) {
+        if (m_Computer->uuid.compare(newState.uuid, Qt::CaseInsensitive) != 0) {
             qInfo() << "Found unexpected PC" << newState.name << "looking for" << m_Computer->name;
             return false;
         }
@@ -163,7 +174,8 @@ ComputerManager::ComputerManager(StreamingPreferences* prefs)
       m_PollingRef(0),
       m_MdnsBrowser(nullptr),
       m_CompatFetcher(nullptr),
-      m_NeedsDelayedFlush(false)
+      m_NeedsDelayedFlush(false),
+      m_CoordSyncInProgress(false)
 {
     QSettings settings;
 
@@ -176,14 +188,34 @@ ComputerManager::ComputerManager(StreamingPreferences* prefs)
         hosts = settings.beginReadArray(SER_HOSTS);
     }
 
-    // Inflate our hosts from QSettings
+    // Inflate our hosts from QSettings, skipping/folding any legacy duplicates.
+    bool hadDuplicates = false;
     for (int i = 0; i < hosts; i++) {
         settings.setArrayIndex(i);
         NvComputer* computer = new NvComputer(settings);
+        if (computer->uuid.trimmed().isEmpty()) {
+            delete computer;
+            hadDuplicates = true;
+            continue;
+        }
+        NvComputer* existing = findKnownHostByUuidLocked(computer->uuid);
+        if (existing != nullptr) {
+            if (existing->serverCert.isNull() && !computer->serverCert.isNull()) {
+                existing->serverCert = computer->serverCert;
+            }
+            if (existing->coordDeviceId.isEmpty() && !computer->coordDeviceId.isEmpty()) {
+                existing->coordDeviceId = computer->coordDeviceId;
+            }
+            delete computer;
+            hadDuplicates = true;
+            continue;
+        }
         m_KnownHosts[computer->uuid] = computer;
         m_LastSerializedHosts[computer->uuid] = *computer;
     }
     settings.endArray();
+
+    deduplicateLoadedHosts();
 
     // Fetch latest compatibility data asynchronously
     m_CompatFetcher.start();
@@ -192,12 +224,20 @@ ComputerManager::ComputerManager(StreamingPreferences* prefs)
     m_DelayedFlushThread = new DelayedFlushThread(this);
     m_DelayedFlushThread->start();
 
+    if (hadDuplicates) {
+        saveHosts();
+    }
+
     // To quit in a timely manner, we must block additional requests
     // after we receive the aboutToQuit() signal. This is necessary
     // because NvHTTP uses aboutToQuit() to abort requests in progress
     // while quitting, however this is a one time signal - additional
     // requests would not be aborted and block termination.
     connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, &ComputerManager::handleAboutToQuit);
+    connect(this, &ComputerManager::pairingCompleted, this, [this](NvComputer* computer, QString) {
+        QWriteLocker lock(&m_Lock);
+        m_CoordPairInProgress.remove(computer->uuid);
+    });
 }
 
 ComputerManager::~ComputerManager()
@@ -360,35 +400,44 @@ QHostAddress ComputerManager::getBestGlobalAddressV6(QVector<QHostAddress> &addr
 
 void ComputerManager::startPolling()
 {
-    QWriteLocker lock(&m_Lock);
+    bool shouldSyncCoord = false;
+    {
+        QWriteLocker lock(&m_Lock);
 
-    if (++m_PollingRef > 1) {
-        return;
+        if (++m_PollingRef > 1) {
+            return;
+        }
+
+        if (m_Prefs->enableMdns) {
+            // Start an MDNS query for GameStream hosts
+            m_MdnsServer.reset(new QMdnsEngine::Server());
+            m_MdnsBrowser = new QMdnsEngine::Browser(m_MdnsServer.data(), "_nvstream._tcp.local.");
+            connect(m_MdnsBrowser, &QMdnsEngine::Browser::serviceAdded,
+                    this, [this](const QMdnsEngine::Service& service) {
+                qInfo() << "Discovered mDNS host:" << service.hostname();
+
+                MdnsPendingComputer* pendingComputer = new MdnsPendingComputer(m_MdnsServer, service);
+                connect(pendingComputer, &MdnsPendingComputer::resolvedHost,
+                        this, &ComputerManager::handleMdnsServiceResolved);
+                m_PendingResolution.append(pendingComputer);
+            });
+        }
+        else {
+            qWarning() << "mDNS is disabled by user preference";
+        }
+
+        // Start polling threads for each known host
+        QMapIterator<QString, NvComputer*> i(m_KnownHosts);
+        while (i.hasNext()) {
+            i.next();
+            startPollingComputer(i.value());
+        }
+
+        shouldSyncCoord = m_Prefs->enableCoordination;
     }
 
-    if (m_Prefs->enableMdns) {
-        // Start an MDNS query for GameStream hosts
-        m_MdnsServer.reset(new QMdnsEngine::Server());
-        m_MdnsBrowser = new QMdnsEngine::Browser(m_MdnsServer.data(), "_nvstream._tcp.local.");
-        connect(m_MdnsBrowser, &QMdnsEngine::Browser::serviceAdded,
-                this, [this](const QMdnsEngine::Service& service) {
-            qInfo() << "Discovered mDNS host:" << service.hostname();
-
-            MdnsPendingComputer* pendingComputer = new MdnsPendingComputer(m_MdnsServer, service);
-            connect(pendingComputer, &MdnsPendingComputer::resolvedHost,
-                    this, &ComputerManager::handleMdnsServiceResolved);
-            m_PendingResolution.append(pendingComputer);
-        });
-    }
-    else {
-        qWarning() << "mDNS is disabled by user preference";
-    }
-
-    // Start polling threads for each known host
-    QMapIterator<QString, NvComputer*> i(m_KnownHosts);
-    while (i.hasNext()) {
-        i.next();
-        startPollingComputer(i.value());
+    if (shouldSyncCoord) {
+        syncCoordinationHosts();
     }
 }
 
@@ -483,6 +532,8 @@ void ComputerManager::handleComputerStateChanged(NvComputer* computer)
 
     // Save updates to this host
     saveHost(computer);
+
+    maybeAttemptCoordinationPair(computer);
 }
 
 QVector<NvComputer*> ComputerManager::getComputers()
@@ -747,12 +798,22 @@ class PendingAddTask : public QObject, public QRunnable
     Q_OBJECT
 
 public:
-    PendingAddTask(ComputerManager* computerManager, QString name, NvAddress address, NvAddress mdnsIpv6Address, bool mdns)
+    PendingAddTask(ComputerManager* computerManager,
+                   QString name,
+                   NvAddress address,
+                   NvAddress mdnsIpv6Address,
+                   bool mdns,
+                   bool coordSync = false,
+                   QString coordDeviceId = QString(),
+                   NvAddress fallbackLocalAddress = NvAddress())
         : m_ComputerManager(computerManager),
           m_Name(name),
           m_Address(address),
           m_MdnsIpv6Address(mdnsIpv6Address),
           m_Mdns(mdns),
+          m_CoordSync(coordSync),
+          m_CoordDeviceId(std::move(coordDeviceId)),
+          m_FallbackLocalAddress(fallbackLocalAddress),
           m_AboutToQuit(false)
     {
         connect(this, &PendingAddTask::computerAddCompleted,
@@ -774,7 +835,7 @@ private:
         m_AboutToQuit = true;
     }
 
-    QString fetchServerInfo(NvHTTP& http)
+    QString fetchServerInfo(NvHTTP& http, bool suppressErrors = false)
     {
         QString serverInfo;
 
@@ -804,7 +865,7 @@ private:
             }
             return serverInfo;
         } catch (...) {
-            if (!m_Mdns) {
+            if (!m_Mdns && !m_CoordSync && !suppressErrors) {
                 unsigned int portTestResult;
 
                 if (m_ComputerManager->m_Prefs->detectNetworkBlocking) {
@@ -837,16 +898,26 @@ private:
                         << "and IPv6 address" << m_MdnsIpv6Address.toString();
             }
         }
+        else if (m_CoordSync) {
+            qInfo() << "Processing PC" << m_Name << "at" << m_Address.toString() << "from coordination server";
+        }
         else {
             qInfo() << "Processing new PC at" << m_Address.toString() << "from user";
         }
 
         // Perform initial serverinfo fetch over HTTP since we don't know which cert to use
-        QString serverInfo = fetchServerInfo(http);
+        bool hasFallback = !m_MdnsIpv6Address.isNull() ||
+                           (!m_FallbackLocalAddress.isNull() && m_FallbackLocalAddress != m_Address);
+        QString serverInfo = fetchServerInfo(http, hasFallback);
         if (serverInfo.isEmpty() && !m_MdnsIpv6Address.isNull()) {
             // Retry using the global IPv6 address if the IPv4 or link-local IPv6 address fails
             http.setAddress(m_MdnsIpv6Address);
-            serverInfo = fetchServerInfo(http);
+            serverInfo = fetchServerInfo(http, !m_FallbackLocalAddress.isNull());
+        }
+        if (serverInfo.isEmpty() && !m_FallbackLocalAddress.isNull() && m_FallbackLocalAddress != m_Address) {
+            // Retry using the LAN local_ip reported by the coordination agent (handles LAN hairpin NAT)
+            http.setAddress(m_FallbackLocalAddress);
+            serverInfo = fetchServerInfo(http, false);
         }
         if (serverInfo.isEmpty()) {
             return;
@@ -855,12 +926,20 @@ private:
         // Create initial newComputer using HTTP serverinfo with no pinned cert
         NvComputer* newComputer = new NvComputer(http, serverInfo);
         http.setTrueUid(!newComputer->isNvidiaServerSoftware);
+        if (newComputer->uuid.isEmpty()) {
+            qWarning() << "Ignoring host with empty uniqueid at" << http.address().toString();
+            delete newComputer;
+            return;
+        }
+        if (!m_CoordDeviceId.isEmpty()) {
+            newComputer->coordDeviceId = m_CoordDeviceId;
+        }
 
         // Check if we have a record of this host UUID to pull the pinned cert
         NvComputer* existingComputer;
         {
             QReadLocker lock(&m_ComputerManager->m_Lock);
-            existingComputer = m_ComputerManager->m_KnownHosts.value(newComputer->uuid);
+            existingComputer = m_ComputerManager->findKnownHostByUuidLocked(newComputer->uuid);
             if (existingComputer != nullptr) {
                 http.setServerCert(existingComputer->serverCert);
             }
@@ -871,11 +950,13 @@ private:
             Q_ASSERT(http.httpsPort() != 0);
             serverInfo = fetchServerInfo(http);
             if (serverInfo.isEmpty()) {
+                delete newComputer;
                 return;
             }
 
             // Update the polled computer with the HTTPS information
             NvComputer httpsComputer(http, serverInfo);
+            httpsComputer.coordDeviceId = newComputer->coordDeviceId;
             newComputer->update(httpsComputer);
         }
 
@@ -907,6 +988,9 @@ private:
         }
         else {
             newComputer->manualAddress = m_Address;
+            if (!m_FallbackLocalAddress.isNull() && newComputer->localAddress.isNull()) {
+                newComputer->localAddress = m_FallbackLocalAddress;
+            }
         }
 
         QHostAddress hostAddress(m_Address.address());
@@ -915,23 +999,21 @@ private:
                 hostAddress.isInSubnet(QHostAddress("172.16.0.0"), 12) ||
                 hostAddress.isInSubnet(QHostAddress("192.168.0.0"), 16);
 
+        NvComputer* replacedStaleComputer = nullptr;
+        ComputerPollingEntry* replacedPollingEntry = nullptr;
+
         {
             // Check if this PC already exists using opportunistic read lock
             m_ComputerManager->m_Lock.lockForRead();
-            NvComputer* existingComputer = m_ComputerManager->m_KnownHosts.value(newComputer->uuid);
+            NvComputer* existingComputer = m_ComputerManager->findKnownHostByUuidLocked(newComputer->uuid);
 
             // If it doesn't already exist, convert to a write lock in preparation for updating.
-            //
-            // NB: ComputerManager's lock protects the host map itself, not the elements inside.
-            // Those are protected by their individual locks. Since we only mutate the map itself
-            // when the PC doesn't exist, we need the lock in write-mode for that case only.
             if (existingComputer == nullptr) {
                 m_ComputerManager->m_Lock.unlock();
                 m_ComputerManager->m_Lock.lockForWrite();
 
-                // Since we had to unlock to lock for write, someone could have raced and added
-                // this PC before us. We have to check again whether it already exists.
-                existingComputer = m_ComputerManager->m_KnownHosts.value(newComputer->uuid);
+                // Re-check after upgrading lock
+                existingComputer = m_ComputerManager->findKnownHostByUuidLocked(newComputer->uuid);
             }
 
             if (existingComputer != nullptr) {
@@ -942,8 +1024,8 @@ private:
                 // Drop the lock before notifying
                 m_ComputerManager->m_Lock.unlock();
 
-                // For non-mDNS clients, let them know it succeeded
-                if (!m_Mdns) {
+                // For non-mDNS manual adds, let them know it succeeded
+                if (!m_Mdns && !m_CoordSync) {
                     emit computerAddCompleted(true, false);
                 }
 
@@ -954,6 +1036,23 @@ private:
                 }
             }
             else {
+                // Deduplicate against any stale/replaced entry representing the same physical machine
+                // (e.g. same coordDeviceId, same non-empty MAC address, or same host:port whose Sunshine UUID changed).
+                replacedStaleComputer = m_ComputerManager->findDuplicateHostLocked(newComputer, m_CoordDeviceId);
+                if (replacedStaleComputer != nullptr) {
+                    qInfo() << "Replacing duplicate/stale host" << replacedStaleComputer->name
+                            << "(" << replacedStaleComputer->uuid << ") with"
+                            << newComputer->name << "(" << newComputer->uuid << ")";
+                    if (replacedStaleComputer->hasCustomName) {
+                        newComputer->name = replacedStaleComputer->name;
+                        newComputer->hasCustomName = true;
+                    }
+                    if (newComputer->coordDeviceId.isEmpty() && !replacedStaleComputer->coordDeviceId.isEmpty()) {
+                        newComputer->coordDeviceId = replacedStaleComputer->coordDeviceId;
+                    }
+                    m_ComputerManager->removeKnownHostLocked(replacedStaleComputer, &replacedPollingEntry);
+                }
+
                 // Store this in our active sets
                 m_ComputerManager->m_KnownHosts[newComputer->uuid] = newComputer;
 
@@ -976,14 +1075,22 @@ private:
                     }
                 }
 
-                // For non-mDNS clients, let them know it succeeded
-                if (!m_Mdns) {
+                // For non-mDNS manual adds, let them know it succeeded
+                if (!m_Mdns && !m_CoordSync) {
                     emit computerAddCompleted(true, false);
                 }
 
                 // Tell our client about this new PC
                 emit computerStateChanged(newComputer);
             }
+        }
+
+        // Safely clean up any replaced stale host outside m_Lock
+        if (replacedStaleComputer != nullptr) {
+            m_ComputerManager->saveHosts();
+            delete replacedPollingEntry;
+            BoxArtManager::deleteBoxArt(replacedStaleComputer);
+            delete replacedStaleComputer;
         }
     }
 
@@ -992,15 +1099,707 @@ private:
     NvAddress m_Address;
     NvAddress m_MdnsIpv6Address;
     bool m_Mdns;
+    bool m_CoordSync;
+    QString m_CoordDeviceId;
+    NvAddress m_FallbackLocalAddress;
     bool m_AboutToQuit;
 };
 
-void ComputerManager::addNewHost(NvAddress address, bool mdns, QString name, NvAddress mdnsIpv6Address)
+void ComputerManager::addNewHost(NvAddress address,
+                                 bool mdns,
+                                 QString name,
+                                 NvAddress mdnsIpv6Address,
+                                 bool coordSync,
+                                 QString coordDeviceId,
+                                 NvAddress fallbackLocalAddress)
 {
     // Punt to a worker thread to avoid stalling the
     // UI while waiting for serverinfo query to complete
-    PendingAddTask* addTask = new PendingAddTask(this, name, address, mdnsIpv6Address, mdns);
+    PendingAddTask* addTask = new PendingAddTask(
+        this, name, address, mdnsIpv6Address, mdns, coordSync, std::move(coordDeviceId), fallbackLocalAddress);
     QThreadPool::globalInstance()->start(addTask);
+}
+
+static bool coordinationLogin(QNetworkAccessManager& nam,
+                              const QString& serverUrl,
+                              const QString& email,
+                              const QString& password,
+                              QString& authToken,
+                              QString& errorText)
+{
+    QNetworkRequest request(QUrl(serverUrl + "/v1/auth/login"));
+    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+
+    QJsonObject payload{
+        {"email", email},
+        {"password", password},
+    };
+
+    QNetworkReply* reply = nam.post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    QEventLoop waitLoop;
+    QObject::connect(reply, &QNetworkReply::finished, &waitLoop, &QEventLoop::quit);
+    waitLoop.exec();
+
+    QByteArray body = reply->readAll();
+    if (reply->error() != QNetworkReply::NoError) {
+        errorText = QCoreApplication::translate("ComputerManager", "Coordination login failed: %1")
+                        .arg(reply->errorString());
+        reply->deleteLater();
+        return false;
+    }
+
+    const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    reply->deleteLater();
+    if (statusCode != 200) {
+        errorText = QCoreApplication::translate("ComputerManager", "Coordination login failed with HTTP %1: %2")
+                        .arg(statusCode)
+                        .arg(QString::fromUtf8(body));
+        return false;
+    }
+
+    QJsonParseError parseError;
+    QJsonDocument doc = QJsonDocument::fromJson(body, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+        errorText = QCoreApplication::translate("ComputerManager", "Coordination login returned invalid JSON");
+        return false;
+    }
+
+    authToken = doc.object().value("token").toString();
+    if (authToken.isEmpty()) {
+        errorText = QCoreApplication::translate("ComputerManager", "Coordination login did not return a token");
+        return false;
+    }
+
+    return true;
+}
+
+class PendingCoordSyncTask : public QObject, public QRunnable
+{
+    Q_OBJECT
+
+public:
+    PendingCoordSyncTask(QString serverUrl, QString email, QString password, QString cachedToken)
+        : m_ServerUrl(std::move(serverUrl)),
+          m_Email(std::move(email)),
+          m_Password(std::move(password)),
+          m_CachedToken(std::move(cachedToken))
+    {
+    }
+
+signals:
+    void coordHostDiscovered(QString name,
+                             QString host,
+                             quint16 port,
+                             QString deviceId,
+                             QString localIp,
+                             QString sunshineUuid);
+    void coordSyncCompleted(QString error, QString authToken, QStringList activeDeviceIds);
+
+private:
+    void run() override
+    {
+        QNetworkAccessManager nam;
+        QString authToken = m_CachedToken;
+        QString errorText;
+
+        auto fetchDevices = [&](const QString& token, int& outStatus, QByteArray& outBody, QString& outNetErr) -> bool {
+            QNetworkRequest request(QUrl(m_ServerUrl + "/v1/devices"));
+            request.setRawHeader("Authorization", QString("Bearer %1").arg(token).toUtf8());
+            request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+
+            QNetworkReply* reply = nam.get(request);
+            QEventLoop waitLoop;
+            connect(reply, &QNetworkReply::finished, &waitLoop, &QEventLoop::quit);
+            waitLoop.exec();
+
+            outStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            outBody = reply->readAll();
+            const bool ok = reply->error() == QNetworkReply::NoError && outStatus == 200;
+            if (!ok) {
+                outNetErr = reply->errorString();
+            }
+            reply->deleteLater();
+            return ok;
+        };
+
+        if (authToken.isEmpty()) {
+            if (!coordinationLogin(nam, m_ServerUrl, m_Email, m_Password, authToken, errorText)) {
+                emit coordSyncCompleted(errorText, QString(), QStringList());
+                return;
+            }
+        }
+
+        int statusCode = 0;
+        QByteArray body;
+        QString netErr;
+        bool fetched = fetchDevices(authToken, statusCode, body, netErr);
+        if (!fetched && statusCode == 401) {
+            // Cached token expired or was revoked; re-authenticate once.
+            authToken.clear();
+            if (!coordinationLogin(nam, m_ServerUrl, m_Email, m_Password, authToken, errorText)) {
+                emit coordSyncCompleted(errorText, QString(), QStringList());
+                return;
+            }
+            fetched = fetchDevices(authToken, statusCode, body, netErr);
+        }
+
+        if (!fetched) {
+            emit coordSyncCompleted(tr("Coordination sync failed: %1").arg(netErr), authToken, QStringList());
+            return;
+        }
+
+        QJsonParseError parseError;
+        QJsonDocument doc = QJsonDocument::fromJson(body, &parseError);
+        if (parseError.error != QJsonParseError::NoError || !doc.isArray()) {
+            emit coordSyncCompleted(tr("Coordination sync returned invalid JSON"), authToken, QStringList());
+            return;
+        }
+
+        const QJsonArray devices = doc.array();
+        QSet<QString> seenDeviceIds;
+        QSet<QString> seenHostKeys;
+        QSet<QString> seenSunshineUuids;
+        QStringList activeDeviceIds;
+
+        for (const QJsonValue& value : devices) {
+            if (!value.isObject()) {
+                continue;
+            }
+
+            QJsonObject obj = value.toObject();
+            const QString role = obj.value("role").toString();
+            if (role == "moonlight_client") {
+                continue;
+            }
+
+            const QString sunshineUrl = obj.value("sunshine_url").toString().trimmed();
+            const QString deviceId = obj.value("id").toString().trimmed();
+            const QString deviceName = obj.value("device_name").toString().trimmed();
+            const QString localIp = obj.value("local_ip").toString().trimmed();
+            const QString sunshineUuid = obj.value("sunshine_uuid").toString().trimmed();
+            if (sunshineUrl.isEmpty() || deviceId.isEmpty()) {
+                continue;
+            }
+
+            QUrl parsed = QUrl::fromUserInput(sunshineUrl);
+            if (!parsed.isValid() || parsed.host().isEmpty()) {
+                continue;
+            }
+
+            const quint16 port = static_cast<quint16>(parsed.port(DEFAULT_HTTP_PORT));
+            const QString hostKey = parsed.host().trimmed().toLower() + ":" + QString::number(port);
+            const QString uuidKey = sunshineUuid.toLower();
+
+            if (seenDeviceIds.contains(deviceId)) {
+                continue;
+            }
+            if (!uuidKey.isEmpty() && seenSunshineUuids.contains(uuidKey)) {
+                continue;
+            }
+            if (seenHostKeys.contains(hostKey)) {
+                continue;
+            }
+
+            seenDeviceIds.insert(deviceId);
+            seenHostKeys.insert(hostKey);
+            if (!uuidKey.isEmpty()) {
+                seenSunshineUuids.insert(uuidKey);
+            }
+            activeDeviceIds.append(deviceId);
+
+            emit coordHostDiscovered(deviceName, parsed.host(), port, deviceId, localIp, sunshineUuid);
+        }
+
+        emit coordSyncCompleted(QString(), authToken, activeDeviceIds);
+    }
+
+    QString m_ServerUrl;
+    QString m_Email;
+    QString m_Password;
+    QString m_CachedToken;
+};
+
+class PendingCoordPairTask : public QObject, public QRunnable
+{
+    Q_OBJECT
+
+public:
+    PendingCoordPairTask(QString serverUrl,
+                         QString email,
+                         QString password,
+                         QString cachedToken,
+                         QString targetDeviceId,
+                         QString clientName,
+                         QString pin)
+        : m_ServerUrl(std::move(serverUrl)),
+          m_Email(std::move(email)),
+          m_Password(std::move(password)),
+          m_CachedToken(std::move(cachedToken)),
+          m_TargetDeviceId(std::move(targetDeviceId)),
+          m_ClientName(std::move(clientName)),
+          m_Pin(std::move(pin))
+    {
+    }
+
+signals:
+    void pairRequestQueued(QString error, QString authToken);
+
+private:
+    void run() override
+    {
+        QNetworkAccessManager nam;
+        QString authToken = m_CachedToken;
+        QString errorText;
+
+        auto postPair = [&](const QString& token, int& outStatus, QByteArray& outBody, QString& outNetErr) -> bool {
+            QNetworkRequest request(QUrl(m_ServerUrl + "/v1/pair/request"));
+            request.setRawHeader("Authorization", QString("Bearer %1").arg(token).toUtf8());
+            request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+
+            QJsonObject payload{
+                {"target_device_id", m_TargetDeviceId},
+                {"client_device_name", m_ClientName},
+                {"client_pin", m_Pin},
+            };
+
+            QNetworkReply* reply = nam.post(request, QJsonDocument(payload).toJson(QJsonDocument::Compact));
+            QEventLoop waitLoop;
+            connect(reply, &QNetworkReply::finished, &waitLoop, &QEventLoop::quit);
+            waitLoop.exec();
+
+            outStatus = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+            outBody = reply->readAll();
+            const bool ok = reply->error() == QNetworkReply::NoError && outStatus == 201;
+            if (!ok) {
+                outNetErr = reply->errorString();
+            }
+            reply->deleteLater();
+            return ok;
+        };
+
+        if (authToken.isEmpty()) {
+            if (!coordinationLogin(nam, m_ServerUrl, m_Email, m_Password, authToken, errorText)) {
+                emit pairRequestQueued(errorText, QString());
+                return;
+            }
+        }
+
+        int statusCode = 0;
+        QByteArray body;
+        QString netErr;
+        bool queued = postPair(authToken, statusCode, body, netErr);
+        if (!queued && statusCode == 401) {
+            authToken.clear();
+            if (!coordinationLogin(nam, m_ServerUrl, m_Email, m_Password, authToken, errorText)) {
+                emit pairRequestQueued(errorText, QString());
+                return;
+            }
+            queued = postPair(authToken, statusCode, body, netErr);
+        }
+
+        if (!queued) {
+            if (statusCode != 0 && statusCode != 201) {
+                emit pairRequestQueued(tr("Coordination pair request failed with HTTP %1: %2")
+                                       .arg(statusCode)
+                                       .arg(QString::fromUtf8(body)),
+                                       authToken);
+            } else {
+                emit pairRequestQueued(tr("Coordination pair request failed: %1").arg(netErr), authToken);
+            }
+            return;
+        }
+
+        emit pairRequestQueued(QString(), authToken);
+    }
+
+    QString m_ServerUrl;
+    QString m_Email;
+    QString m_Password;
+    QString m_CachedToken;
+    QString m_TargetDeviceId;
+    QString m_ClientName;
+    QString m_Pin;
+};
+
+QString ComputerManager::coordHostKey(const QString& host, quint16 port)
+{
+    return host.trimmed().toLower() + ":" + QString::number(port);
+}
+
+QString ComputerManager::normalizedUuidKey(const QString& uuid)
+{
+    return uuid.trimmed().toLower();
+}
+
+NvComputer* ComputerManager::findKnownHostByUuidLocked(const QString& uuid) const
+{
+    const QString target = normalizedUuidKey(uuid);
+    if (target.isEmpty()) {
+        return nullptr;
+    }
+    if (NvComputer* exact = m_KnownHosts.value(uuid, nullptr)) {
+        return exact;
+    }
+    for (NvComputer* computer : std::as_const(m_KnownHosts)) {
+        if (normalizedUuidKey(computer->uuid) == target) {
+            return computer;
+        }
+    }
+    return nullptr;
+}
+
+static bool computersShareAddress(const NvComputer* a, const NvComputer* b)
+{
+    const QVector<NvAddress> aAddrs = a->uniqueAddresses();
+    const QVector<NvAddress> bAddrs = b->uniqueAddresses();
+    for (const NvAddress& x : aAddrs) {
+        if (x.isNull()) {
+            continue;
+        }
+        for (const NvAddress& y : bAddrs) {
+            if (y.isNull()) {
+                continue;
+            }
+            if (x.port() == y.port() && x.address().compare(y.address(), Qt::CaseInsensitive) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static quint16 primaryHttpPort(const NvComputer* c)
+{
+    if (!c->activeAddress.isNull()) return c->activeAddress.port();
+    if (!c->manualAddress.isNull()) return c->manualAddress.port();
+    if (!c->localAddress.isNull()) return c->localAddress.port();
+    return DEFAULT_HTTP_PORT;
+}
+
+NvComputer* ComputerManager::findDuplicateHostLocked(const NvComputer* candidate,
+                                                     const QString& coordDeviceId) const
+{
+    const QString candidateUuid = normalizedUuidKey(candidate->uuid);
+    const QString targetCoordId = !coordDeviceId.isEmpty() ? coordDeviceId : candidate->coordDeviceId;
+    const quint16 candidatePort = primaryHttpPort(candidate);
+
+    for (NvComputer* existing : std::as_const(m_KnownHosts)) {
+        if (normalizedUuidKey(existing->uuid) == candidateUuid) {
+            continue;
+        }
+
+        // 1. Same coordination device ID with a changed Sunshine UUID (e.g. Sunshine reinstall/reset).
+        if (!targetCoordId.isEmpty() && existing->coordDeviceId == targetCoordId) {
+            return existing;
+        }
+
+        // 2. Same non-empty hardware MAC address on the same Sunshine HTTP base port.
+        if (!candidate->macAddress.isEmpty() &&
+            !existing->macAddress.isEmpty() &&
+            candidate->macAddress == existing->macAddress &&
+            primaryHttpPort(existing) == candidatePort) {
+            return existing;
+        }
+
+        // 3. Same host:port address where the old entry has a different UUID.
+        if (computersShareAddress(existing, candidate)) {
+            return existing;
+        }
+    }
+
+    return nullptr;
+}
+
+void ComputerManager::removeKnownHostLocked(NvComputer* computer,
+                                            ComputerPollingEntry** outPollingEntry)
+{
+    *outPollingEntry = m_PollEntries.take(computer->uuid);
+    m_KnownHosts.remove(computer->uuid);
+    m_CoordPairInProgress.remove(computer->uuid);
+}
+
+void ComputerManager::deduplicateLoadedHosts()
+{
+    // Clean up any pre-existing duplicates persisted in QSettings before this fix.
+    QList<NvComputer*> hosts = m_KnownHosts.values();
+    QSet<NvComputer*> toRemove;
+
+    for (int i = 0; i < hosts.size(); ++i) {
+        NvComputer* a = hosts[i];
+        if (toRemove.contains(a)) continue;
+
+        for (int j = i + 1; j < hosts.size(); ++j) {
+            NvComputer* b = hosts[j];
+            if (toRemove.contains(b)) continue;
+
+            const bool sameCoord = !a->coordDeviceId.isEmpty() && a->coordDeviceId == b->coordDeviceId;
+            const bool sameMac = !a->macAddress.isEmpty() && a->macAddress == b->macAddress &&
+                                 primaryHttpPort(a) == primaryHttpPort(b);
+            const bool sameAddr = !a->manualAddress.isNull() && !b->manualAddress.isNull() &&
+                                  a->manualAddress.port() == b->manualAddress.port() &&
+                                  a->manualAddress.address().compare(b->manualAddress.address(), Qt::CaseInsensitive) == 0;
+            if (!sameCoord && !sameMac && !sameAddr) {
+                continue;
+            }
+
+            // Prefer the host that has a pinned serverCert, then coordDeviceId.
+            const int scoreA = (!a->serverCert.isNull() ? 2 : 0) + (!a->coordDeviceId.isEmpty() ? 1 : 0);
+            const int scoreB = (!b->serverCert.isNull() ? 2 : 0) + (!b->coordDeviceId.isEmpty() ? 1 : 0);
+            NvComputer* drop = (scoreB > scoreA) ? a : b;
+            NvComputer* keep = (drop == a) ? b : a;
+
+            if (keep->coordDeviceId.isEmpty() && !drop->coordDeviceId.isEmpty()) {
+                keep->coordDeviceId = drop->coordDeviceId;
+            }
+            toRemove.insert(drop);
+            if (drop == a) {
+                break;
+            }
+        }
+    }
+
+    for (NvComputer* drop : std::as_const(toRemove)) {
+        m_KnownHosts.remove(drop->uuid);
+        m_LastSerializedHosts.remove(drop->uuid);
+        delete drop;
+    }
+}
+
+QString ComputerManager::coordDeviceIdForComputer(const NvComputer* computer) const
+{
+    QReadLocker computerLock(&computer->lock);
+    if (!computer->coordDeviceId.isEmpty()) {
+        return computer->coordDeviceId;
+    }
+
+    const QString uuidKey = normalizedUuidKey(computer->uuid);
+    if (!uuidKey.isEmpty() && m_CoordUuidToDeviceId.contains(uuidKey)) {
+        return m_CoordUuidToDeviceId.value(uuidKey);
+    }
+
+    const QVector<NvAddress> candidates = {
+        computer->activeAddress,
+        computer->manualAddress,
+        computer->localAddress,
+        computer->remoteAddress,
+        computer->ipv6Address,
+    };
+
+    for (const NvAddress& address : candidates) {
+        if (address.isNull()) {
+            continue;
+        }
+
+        const QString key = coordHostKey(address.address(), address.port());
+        if (m_CoordHostToDeviceId.contains(key)) {
+            return m_CoordHostToDeviceId.value(key);
+        }
+    }
+
+    return QString();
+}
+
+void ComputerManager::syncCoordinationHosts()
+{
+    const QString serverUrl = m_Prefs->coordinationServerUrl.trimmed().remove(QRegularExpression("/+$"));
+    const QString email = m_Prefs->coordinationEmail.trimmed();
+    const QString password = m_Prefs->coordinationPassword;
+
+    if (!m_Prefs->enableCoordination || serverUrl.isEmpty() || email.isEmpty() || password.isEmpty()) {
+        emit coordinationSyncCompleted(tr("Coordination server URL, email, and password are required"));
+        return;
+    }
+
+    const QString cacheKey = serverUrl.toLower() + "|" + email.toLower();
+    QString cachedToken;
+    {
+        QWriteLocker lock(&m_Lock);
+        if (m_CoordSyncInProgress) {
+            return;
+        }
+        m_CoordSyncInProgress = true;
+        if (m_CoordAuthCacheKey == cacheKey) {
+            cachedToken = m_CoordAuthToken;
+        } else {
+            m_CoordAuthToken.clear();
+            m_CoordAuthCacheKey = cacheKey;
+        }
+    }
+
+    PendingCoordSyncTask* task = new PendingCoordSyncTask(serverUrl, email, password, cachedToken);
+    connect(task, &PendingCoordSyncTask::coordHostDiscovered, this,
+            [this](QString name,
+                   QString host,
+                   quint16 port,
+                   QString deviceId,
+                   QString localIp,
+                   QString sunshineUuid) {
+        NvAddress manualAddr(host, port);
+        NvAddress fallbackLocalAddr;
+        if (!localIp.isEmpty() && localIp.compare(host, Qt::CaseInsensitive) != 0) {
+            fallbackLocalAddr = NvAddress(localIp, port);
+        }
+
+        NvComputer* linkedExisting = nullptr;
+        {
+            QWriteLocker lock(&m_Lock);
+            m_CoordHostToDeviceId.insert(coordHostKey(host, port), deviceId);
+            if (!fallbackLocalAddr.isNull()) {
+                m_CoordHostToDeviceId.insert(coordHostKey(localIp, port), deviceId);
+            }
+            if (!sunshineUuid.isEmpty()) {
+                m_CoordUuidToDeviceId.insert(normalizedUuidKey(sunshineUuid), deviceId);
+                linkedExisting = findKnownHostByUuidLocked(sunshineUuid);
+            }
+
+            if (linkedExisting != nullptr) {
+                QWriteLocker cLock(&linkedExisting->lock);
+                linkedExisting->coordDeviceId = deviceId;
+                if (linkedExisting->manualAddress.isNull()) {
+                    linkedExisting->manualAddress = manualAddr;
+                }
+                if (linkedExisting->localAddress.isNull() && !fallbackLocalAddr.isNull()) {
+                    linkedExisting->localAddress = fallbackLocalAddr;
+                }
+            }
+        }
+
+        if (linkedExisting != nullptr) {
+            saveHost(linkedExisting);
+            maybeAttemptCoordinationPair(linkedExisting);
+        }
+
+        addNewHost(manualAddr, false, name, NvAddress(), true, deviceId, fallbackLocalAddr);
+    });
+    connect(task, &PendingCoordSyncTask::coordSyncCompleted, this,
+            [this, cacheKey](QString error, QString authToken, QStringList activeDeviceIds) {
+        QList<NvComputer*> removedHosts;
+        QList<ComputerPollingEntry*> removedPollEntries;
+
+        {
+            QWriteLocker lock(&m_Lock);
+            m_CoordSyncInProgress = false;
+            if (!authToken.isEmpty() && m_CoordAuthCacheKey == cacheKey) {
+                m_CoordAuthToken = authToken;
+            }
+
+            // On a clean sync, prune any coordination-originated host that no longer exists on coord-server.
+            if (error.isEmpty()) {
+                const QSet<QString> activeSet(activeDeviceIds.begin(), activeDeviceIds.end());
+                const QList<NvComputer*> known = m_KnownHosts.values();
+                for (NvComputer* c : known) {
+                    if (!c->coordDeviceId.isEmpty() && !activeSet.contains(c->coordDeviceId)) {
+                        ComputerPollingEntry* pollEntry = nullptr;
+                        removeKnownHostLocked(c, &pollEntry);
+                        removedHosts.append(c);
+                        if (pollEntry != nullptr) {
+                            removedPollEntries.append(pollEntry);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!removedHosts.isEmpty()) {
+            saveHosts();
+            for (ComputerPollingEntry* entry : std::as_const(removedPollEntries)) {
+                delete entry;
+            }
+            for (NvComputer* c : std::as_const(removedHosts)) {
+                BoxArtManager::deleteBoxArt(c);
+                delete c;
+            }
+            // Refresh ComputerModel so removed hosts disappear immediately from PcView.
+            emit computerListChanged();
+        }
+
+        emit coordinationSyncCompleted(error);
+    });
+    QThreadPool::globalInstance()->start(task);
+}
+
+void ComputerManager::maybeAttemptCoordinationPair(NvComputer* computer)
+{
+    if (!m_Prefs->enableCoordination || computer == nullptr) {
+        return;
+    }
+
+    QString computerUuid;
+    bool online = false;
+    bool paired = false;
+    {
+        QReadLocker lock(&computer->lock);
+        computerUuid = computer->uuid;
+        online = computer->state == NvComputer::CS_ONLINE;
+        paired = computer->pairState == NvComputer::PS_PAIRED;
+    }
+
+    if (!online || paired) {
+        return;
+    }
+
+    const QString serverUrl = m_Prefs->coordinationServerUrl.trimmed().remove(QRegularExpression("/+$"));
+    const QString email = m_Prefs->coordinationEmail.trimmed();
+    const QString password = m_Prefs->coordinationPassword;
+    const QString cacheKey = serverUrl.toLower() + "|" + email.toLower();
+
+    QString deviceId;
+    QString cachedToken;
+    {
+        QWriteLocker lock(&m_Lock);
+        if (m_CoordPairInProgress.contains(computerUuid)) {
+            return;
+        }
+
+        deviceId = coordDeviceIdForComputer(computer);
+        if (deviceId.isEmpty()) {
+            return;
+        }
+
+        m_CoordPairInProgress.insert(computerUuid);
+        if (m_CoordAuthCacheKey == cacheKey) {
+            cachedToken = m_CoordAuthToken;
+        }
+    }
+
+    QString clientName = m_Prefs->coordinationClientName.trimmed();
+    if (clientName.isEmpty()) {
+        clientName = QHostInfo::localHostName();
+    }
+
+    const QString pin = generatePinString();
+
+    if (serverUrl.isEmpty() || email.isEmpty() || password.isEmpty()) {
+        {
+            QWriteLocker lock(&m_Lock);
+            m_CoordPairInProgress.remove(computerUuid);
+        }
+        emit pairingCompleted(computer, tr("Coordination server URL, email, and password are required"));
+        return;
+    }
+
+    PendingCoordPairTask* task = new PendingCoordPairTask(
+        serverUrl, email, password, cachedToken, deviceId, clientName, pin);
+    connect(task, &PendingCoordPairTask::pairRequestQueued, this,
+            [this, computer, pin, cacheKey](QString error, QString authToken) {
+        if (!authToken.isEmpty()) {
+            QWriteLocker lock(&m_Lock);
+            if (m_CoordAuthCacheKey == cacheKey) {
+                m_CoordAuthToken = authToken;
+            }
+        }
+        if (!error.isEmpty()) {
+            {
+                QWriteLocker lock(&m_Lock);
+                m_CoordPairInProgress.remove(computer->uuid);
+            }
+            emit pairingCompleted(computer, error);
+            return;
+        }
+
+        pairHost(computer, pin);
+    });
+    QThreadPool::globalInstance()->start(task);
 }
 
 QString ComputerManager::generatePinString()

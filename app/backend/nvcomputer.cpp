@@ -22,11 +22,13 @@
 #define SER_SRVCERT "srvcert"
 #define SER_CUSTOMNAME "customname"
 #define SER_NVIDIASOFTWARE "nvidiasw"
+#define SER_COORD_DEVICE_ID "coorddeviceid"
 
 NvComputer::NvComputer(QSettings& settings)
 {
     this->name = settings.value(SER_NAME).toString();
-    this->uuid = settings.value(SER_UUID).toString();
+    this->uuid = settings.value(SER_UUID).toString().trimmed();
+    this->coordDeviceId = settings.value(SER_COORD_DEVICE_ID).toString().trimmed();
     this->hasCustomName = settings.value(SER_CUSTOMNAME).toBool();
     this->macAddress = settings.value(SER_MAC).toByteArray();
     this->localAddress = NvAddress(settings.value(SER_LOCALADDR).toString(),
@@ -81,6 +83,7 @@ void NvComputer::serialize(QSettings& settings, bool serializeApps) const
     settings.setValue(SER_NAME, name);
     settings.setValue(SER_CUSTOMNAME, hasCustomName);
     settings.setValue(SER_UUID, uuid);
+    settings.setValue(SER_COORD_DEVICE_ID, coordDeviceId);
     settings.setValue(SER_MAC, macAddress);
     settings.setValue(SER_LOCALADDR, localAddress.address());
     settings.setValue(SER_LOCALPORT, localAddress.port());
@@ -110,6 +113,7 @@ bool NvComputer::isEqualSerialized(const NvComputer &that) const
     return this->name == that.name &&
            this->hasCustomName == that.hasCustomName &&
            this->uuid == that.uuid &&
+           this->coordDeviceId == that.coordDeviceId &&
            this->macAddress == that.macAddress &&
            this->localAddress == that.localAddress &&
            this->remoteAddress == that.remoteAddress &&
@@ -137,7 +141,7 @@ NvComputer::NvComputer(NvHTTP& http, QString serverInfo)
         this->name = "UNKNOWN";
     }
 
-    this->uuid = NvHTTP::getXmlString(serverInfo, "uniqueid");
+    this->uuid = NvHTTP::getXmlString(serverInfo, "uniqueid").trimmed();
     QString newMacString = NvHTTP::getXmlString(serverInfo, "mac");
     if (newMacString != "00:00:00:00:00:00") {
         QStringList macOctets = newMacString.split(':');
@@ -551,6 +555,7 @@ bool NvComputer::update(const NvComputer& that)
         // Only overwrite the name if it's not custom
         ASSIGN_IF_CHANGED(name);
     }
+    ASSIGN_IF_CHANGED_AND_NONEMPTY(coordDeviceId);
     ASSIGN_IF_CHANGED_AND_NONEMPTY(macAddress);
     ASSIGN_IF_CHANGED_AND_NONNULL(localAddress);
     ASSIGN_IF_CHANGED_AND_NONNULL(remoteAddress);

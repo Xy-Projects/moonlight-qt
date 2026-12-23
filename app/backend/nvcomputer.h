@@ -110,6 +110,7 @@ public:
     QString name;
     bool hasCustomName;
     QString uuid;
+    QString coordDeviceId;
     QSslCertificate serverCert;
     QVector<NvApp> appList;
     bool isNvidiaServerSoftware;

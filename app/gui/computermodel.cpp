@@ -10,6 +10,8 @@ void ComputerModel::initialize(ComputerManager* computerManager)
     m_ComputerManager = computerManager;
     connect(m_ComputerManager, &ComputerManager::computerStateChanged,
             this, &ComputerModel::handleComputerStateChanged);
+    connect(m_ComputerManager, &ComputerManager::computerListChanged,
+            this, &ComputerModel::handleComputerListChanged);
     connect(m_ComputerManager, &ComputerManager::pairingCompleted,
             this, &ComputerModel::handlePairingCompleted);
 
@@ -223,6 +225,16 @@ void ComputerModel::pairComputer(int computerIndex, QString pin)
 void ComputerModel::handlePairingCompleted(NvComputer*, QString error)
 {
     emit pairingCompleted(error.isEmpty() ? QVariant() : error);
+}
+
+void ComputerModel::handleComputerListChanged()
+{
+    QVector<NvComputer*> newComputerList = m_ComputerManager->getComputers();
+    if (m_Computers != newComputerList) {
+        beginResetModel();
+        m_Computers = newComputerList;
+        endResetModel();
+    }
 }
 
 void ComputerModel::handleComputerStateChanged(NvComputer* computer)

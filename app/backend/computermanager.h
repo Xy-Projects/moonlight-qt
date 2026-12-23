@@ -17,6 +17,7 @@
 #include <QTimer>
 #include <QMutex>
 #include <QWaitCondition>
+#include <QSet>
 
 class ComputerManager;
 
@@ -226,8 +227,15 @@ public:
     Q_INVOKABLE void stopPollingAsync();
 
     Q_INVOKABLE void addNewHostManually(QString address);
+    Q_INVOKABLE void syncCoordinationHosts();
 
-    void addNewHost(NvAddress address, bool mdns, QString name = QString(), NvAddress mdnsIpv6Address = NvAddress());
+    void addNewHost(NvAddress address,
+                    bool mdns,
+                    QString name = QString(),
+                    NvAddress mdnsIpv6Address = NvAddress(),
+                    bool coordSync = false,
+                    QString coordDeviceId = QString(),
+                    NvAddress fallbackLocalAddress = NvAddress());
 
     QString generatePinString();
 
@@ -247,11 +255,14 @@ public:
 signals:
     void computerStateChanged(NvComputer* computer);
 
+    void computerListChanged();
+
     void pairingCompleted(NvComputer* computer, QString error);
 
     void computerAddCompleted(QVariant success, QVariant detectedPortBlocking);
 
     void quitAppCompleted(QVariant error);
+    void coordinationSyncCompleted(QString error);
 
 private slots:
     void handleAboutToQuit();
@@ -268,6 +279,14 @@ private:
     QHostAddress getBestGlobalAddressV6(QVector<QHostAddress>& addresses);
 
     void startPollingComputer(NvComputer* computer);
+    void maybeAttemptCoordinationPair(NvComputer* computer);
+    QString coordDeviceIdForComputer(const NvComputer* computer) const;
+    NvComputer* findKnownHostByUuidLocked(const QString& uuid) const;
+    NvComputer* findDuplicateHostLocked(const NvComputer* candidate, const QString& coordDeviceId) const;
+    void removeKnownHostLocked(NvComputer* computer, ComputerPollingEntry** outPollingEntry);
+    void deduplicateLoadedHosts();
+    static QString coordHostKey(const QString& host, quint16 port);
+    static QString normalizedUuidKey(const QString& uuid);
 
     StreamingPreferences* m_Prefs;
     int m_PollingRef;
@@ -283,4 +302,10 @@ private:
     QMutex m_DelayedFlushMutex; // Lock ordering: Must never be acquired while holding NvComputer lock
     QWaitCondition m_DelayedFlushCondition;
     bool m_NeedsDelayedFlush;
+    QMap<QString, QString> m_CoordHostToDeviceId;
+    QMap<QString, QString> m_CoordUuidToDeviceId;
+    QSet<QString> m_CoordPairInProgress;
+    QString m_CoordAuthToken;
+    QString m_CoordAuthCacheKey;
+    bool m_CoordSyncInProgress;
 };
