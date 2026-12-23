@@ -20,6 +20,7 @@
 #include <QEventLoop>
 #include <QHostInfo>
 #include <QRegularExpression>
+#include <QDateTime>
 #include <utility>
 
 #define SER_HOSTS "hosts"
@@ -234,10 +235,6 @@ ComputerManager::ComputerManager(StreamingPreferences* prefs)
     // while quitting, however this is a one time signal - additional
     // requests would not be aborted and block termination.
     connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, this, &ComputerManager::handleAboutToQuit);
-    connect(this, &ComputerManager::pairingCompleted, this, [this](NvComputer* computer, QString) {
-        QWriteLocker lock(&m_Lock);
-        m_CoordPairInProgress.remove(computer->uuid);
-    });
 }
 
 ComputerManager::~ComputerManager()
@@ -630,65 +627,149 @@ class PendingPairingTask : public QObject, public QRunnable
     Q_OBJECT
 
 public:
-    PendingPairingTask(ComputerManager* computerManager, NvComputer* computer, QString pin)
+    PendingPairingTask(ComputerManager* computerManager,
+                       NvComputer* computer,
+                       QString pin,
+                       bool silentAutoPair = false)
         : m_ComputerManager(computerManager),
           m_Computer(computer),
-          m_Pin(pin)
+          m_Pin(pin),
+          m_SilentAutoPair(silentAutoPair)
     {
         connect(this, &PendingPairingTask::pairingCompleted,
-                computerManager, &ComputerManager::pairingCompleted);
+                computerManager, &ComputerManager::handlePairingTaskCompleted);
     }
 
 signals:
-    void pairingCompleted(NvComputer* computer, QString error);
+    void pairingCompleted(NvComputer* computer, QString error, bool silentAutoPair);
 
 private:
     void run()
     {
         NvPairingManager pairingManager(m_Computer);
 
+        // Background coordination auto-pair uses a bounded 45s timeout so a stalled
+        // handshake can never leave a client uniqueid stuck indefinitely in Sunshine's
+        // pending pairing map.
+        const int getServerCertTimeoutMs = m_SilentAutoPair ? 45000 : 0;
+
         try {
-           NvPairingManager::PairState result = pairingManager.pair(m_Computer->appVersion, m_Pin, m_Computer->serverCert);
+           QSslCertificate pairedServerCert;
+           NvPairingManager::PairState result = pairingManager.pair(
+               m_Computer->appVersion, m_Pin, pairedServerCert, getServerCertTimeoutMs);
            switch (result)
            {
            case NvPairingManager::PairState::PIN_WRONG:
-               emit pairingCompleted(m_Computer, tr("The PIN from the PC didn't match. Please try again."));
+               emit pairingCompleted(m_Computer, tr("The PIN from the PC didn't match. Please try again."), m_SilentAutoPair);
                break;
            case NvPairingManager::PairState::FAILED:
                if (m_Computer->currentGameId != 0) {
-                   emit pairingCompleted(m_Computer, tr("You cannot pair while a previous session is still running on the host PC. Quit any running games or reboot the host PC, then try pairing again."));
+                   emit pairingCompleted(m_Computer, tr("You cannot pair while a previous session is still running on the host PC. Quit any running games or reboot the host PC, then try pairing again."), m_SilentAutoPair);
                }
                else {
-                   emit pairingCompleted(m_Computer, tr("Pairing failed. Please try again."));
+                   emit pairingCompleted(m_Computer, tr("Pairing failed. Please try again."), m_SilentAutoPair);
                }
                break;
            case NvPairingManager::PairState::ALREADY_IN_PROGRESS:
-               emit pairingCompleted(m_Computer, tr("Another pairing attempt is already in progress."));
+               emit pairingCompleted(m_Computer, tr("Another pairing attempt is already in progress."), m_SilentAutoPair);
                break;
            case NvPairingManager::PairState::PAIRED:
+               {
+                   QWriteLocker lock(&m_Computer->lock);
+                   m_Computer->serverCert = pairedServerCert;
+                   m_Computer->pairState = NvComputer::PS_PAIRED;
+               }
                // Persist the newly pinned server certificate for this host
                m_ComputerManager->saveHost(m_Computer);
 
-               emit pairingCompleted(m_Computer, nullptr);
+               emit pairingCompleted(m_Computer, nullptr, m_SilentAutoPair);
                break;
            }
         } catch (const GfeHttpResponseException& e) {
-            emit pairingCompleted(m_Computer, tr("GeForce Experience returned error: %1").arg(e.toQString()));
+            if (e.getStatusCode() == 409) {
+                emit pairingCompleted(
+                    m_Computer,
+                    tr("A pairing session with this host is already pending (Error 409). Wait a few seconds for automatic pairing to finish or try again shortly."),
+                    m_SilentAutoPair);
+            }
+            else {
+                emit pairingCompleted(m_Computer, tr("GeForce Experience returned error: %1").arg(e.toQString()), m_SilentAutoPair);
+            }
         } catch (const QtNetworkReplyException& e) {
-            emit pairingCompleted(m_Computer, e.toQString());
+            emit pairingCompleted(m_Computer, e.toQString(), m_SilentAutoPair);
         }
     }
 
     ComputerManager* m_ComputerManager;
     NvComputer* m_Computer;
     QString m_Pin;
+    bool m_SilentAutoPair;
 };
 
-void ComputerManager::pairHost(NvComputer* computer, QString pin)
+void ComputerManager::handlePairingTaskCompleted(NvComputer* computer, QString error, bool silentAutoPair)
 {
+    bool notifyUi = !silentAutoPair;
+    QString computerUuid;
+    if (computer != nullptr) {
+        QReadLocker cLock(&computer->lock);
+        computerUuid = computer->uuid;
+    }
+
+    {
+        QWriteLocker lock(&m_Lock);
+        if (!computerUuid.isEmpty()) {
+            m_CoordPairInProgress.remove(computerUuid);
+            if (m_InteractivePairWaiters.remove(computerUuid)) {
+                notifyUi = true;
+            }
+        }
+    }
+
+    if (error.isEmpty()) {
+        if (computer != nullptr) {
+            // Immediately refresh UI so the padlock disappears without waiting for the next poll.
+            emit computerStateChanged(computer);
+        }
+        emit pairingCompleted(computer, nullptr);
+        return;
+    }
+
+    if (notifyUi) {
+        emit pairingCompleted(computer, error);
+    } else {
+        qWarning() << "Background coordination auto-pair did not complete for"
+                   << (computer != nullptr ? computer->name : QStringLiteral("<unknown>"))
+                   << ":" << error;
+    }
+}
+
+void ComputerManager::pairHost(NvComputer* computer, QString pin, bool silentAutoPair)
+{
+    if (computer == nullptr) {
+        return;
+    }
+
+    if (!silentAutoPair) {
+        // If a pairing attempt (auto-pair or previous click) is ALREADY open on Sunshine for
+        // this host, do not open a second colliding GET /pair (which causes Sunshine HTTP 409).
+        // Attach the interactive dialog to the in-flight pairing attempt instead.
+        QString uuid;
+        {
+            QReadLocker cLock(&computer->lock);
+            uuid = computer->uuid;
+        }
+        QWriteLocker lock(&m_Lock);
+        if (m_CoordPairInProgress.contains(uuid)) {
+            qInfo() << "Attaching interactive pair click to in-flight pairing attempt for" << computer->name;
+            m_InteractivePairWaiters.insert(uuid);
+            return;
+        }
+        m_CoordPairInProgress.insert(uuid);
+    }
+
     // Punt to a worker thread to avoid stalling the
     // UI while waiting for pairing to complete
-    PendingPairingTask* pairing = new PendingPairingTask(this, computer, pin);
+    PendingPairingTask* pairing = new PendingPairingTask(this, computer, pin, silentAutoPair);
     QThreadPool::globalInstance()->start(pairing);
 }
 
@@ -1516,6 +1597,8 @@ void ComputerManager::removeKnownHostLocked(NvComputer* computer,
     *outPollingEntry = m_PollEntries.take(computer->uuid);
     m_KnownHosts.remove(computer->uuid);
     m_CoordPairInProgress.remove(computer->uuid);
+    m_InteractivePairWaiters.remove(computer->uuid);
+    m_CoordPairLastAttemptMs.remove(computer->uuid);
 }
 
 void ComputerManager::deduplicateLoadedHosts()
@@ -1664,12 +1747,22 @@ void ComputerManager::syncCoordinationHosts()
             }
         }
 
+        bool alreadyOnlineAndPaired = false;
         if (linkedExisting != nullptr) {
+            {
+                QReadLocker cLock(&linkedExisting->lock);
+                alreadyOnlineAndPaired = linkedExisting->state == NvComputer::CS_ONLINE &&
+                                         linkedExisting->pairState == NvComputer::PS_PAIRED;
+            }
             saveHost(linkedExisting);
-            maybeAttemptCoordinationPair(linkedExisting);
+            if (!alreadyOnlineAndPaired) {
+                maybeAttemptCoordinationPair(linkedExisting);
+            }
         }
 
-        addNewHost(manualAddr, false, name, NvAddress(), true, deviceId, fallbackLocalAddr);
+        if (!alreadyOnlineAndPaired) {
+            addNewHost(manualAddr, false, name, NvAddress(), true, deviceId, fallbackLocalAddr);
+        }
     });
     connect(task, &PendingCoordSyncTask::coordSyncCompleted, this,
             [this, cacheKey](QString error, QString authToken, QStringList activeDeviceIds) {
@@ -1745,9 +1838,15 @@ void ComputerManager::maybeAttemptCoordinationPair(NvComputer* computer)
 
     QString deviceId;
     QString cachedToken;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     {
         QWriteLocker lock(&m_Lock);
         if (m_CoordPairInProgress.contains(computerUuid)) {
+            return;
+        }
+
+        const qint64 lastAttemptMs = m_CoordPairLastAttemptMs.value(computerUuid, 0);
+        if (lastAttemptMs > 0 && (nowMs - lastAttemptMs) < 45000) {
             return;
         }
 
@@ -1757,6 +1856,7 @@ void ComputerManager::maybeAttemptCoordinationPair(NvComputer* computer)
         }
 
         m_CoordPairInProgress.insert(computerUuid);
+        m_CoordPairLastAttemptMs.insert(computerUuid, nowMs);
         if (m_CoordAuthCacheKey == cacheKey) {
             cachedToken = m_CoordAuthToken;
         }
@@ -1774,32 +1874,38 @@ void ComputerManager::maybeAttemptCoordinationPair(NvComputer* computer)
             QWriteLocker lock(&m_Lock);
             m_CoordPairInProgress.remove(computerUuid);
         }
-        emit pairingCompleted(computer, tr("Coordination server URL, email, and password are required"));
         return;
     }
 
-    PendingCoordPairTask* task = new PendingCoordPairTask(
-        serverUrl, email, password, cachedToken, deviceId, clientName, pin);
-    connect(task, &PendingCoordPairTask::pairRequestQueued, this,
-            [this, computer, pin, cacheKey](QString error, QString authToken) {
-        if (!authToken.isEmpty()) {
-            QWriteLocker lock(&m_Lock);
-            if (m_CoordAuthCacheKey == cacheKey) {
-                m_CoordAuthToken = authToken;
+    // Start GET /pair?phrase=getservercert on Sunshine FIRST so Sunshine registers our
+    // pending pairing session BEFORE the host machine-agent receives /v1/pair/pending
+    // and submits the PIN via Sunshine's /api/pin endpoint.
+    pairHost(computer, pin, true);
+
+    QTimer::singleShot(400, this, [this, computerUuid, serverUrl, email, password, cachedToken, deviceId, clientName, pin, cacheKey]() {
+        {
+            QReadLocker lock(&m_Lock);
+            if (!m_CoordPairInProgress.contains(computerUuid) || findKnownHostByUuidLocked(computerUuid) == nullptr) {
+                return;
             }
-        }
-        if (!error.isEmpty()) {
-            {
-                QWriteLocker lock(&m_Lock);
-                m_CoordPairInProgress.remove(computer->uuid);
-            }
-            emit pairingCompleted(computer, error);
-            return;
         }
 
-        pairHost(computer, pin);
+        PendingCoordPairTask* task = new PendingCoordPairTask(
+            serverUrl, email, password, cachedToken, deviceId, clientName, pin);
+        connect(task, &PendingCoordPairTask::pairRequestQueued, this,
+                [this, computerUuid, cacheKey](QString error, QString authToken) {
+            if (!authToken.isEmpty()) {
+                QWriteLocker lock(&m_Lock);
+                if (m_CoordAuthCacheKey == cacheKey) {
+                    m_CoordAuthToken = authToken;
+                }
+            }
+            if (!error.isEmpty()) {
+                qWarning() << "Failed to queue coordination pair request for" << computerUuid << ":" << error;
+            }
+        });
+        QThreadPool::globalInstance()->start(task);
     });
-    QThreadPool::globalInstance()->start(task);
 }
 
 QString ComputerManager::generatePinString()

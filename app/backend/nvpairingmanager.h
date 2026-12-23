@@ -22,7 +22,7 @@ public:
     ~NvPairingManager();
 
     PairState
-    pair(QString appVersion, QString pin, QSslCertificate& serverCert);
+    pair(QString appVersion, QString pin, QSslCertificate& serverCert, int getServerCertTimeoutMs = 0);
 
 private:
     QByteArray

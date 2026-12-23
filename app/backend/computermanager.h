@@ -239,7 +239,7 @@ public:
 
     QString generatePinString();
 
-    void pairHost(NvComputer* computer, QString pin);
+    void pairHost(NvComputer* computer, QString pin, bool silentAutoPair = false);
 
     void quitRunningApp(NvComputer* computer);
 
@@ -268,6 +268,8 @@ private slots:
     void handleAboutToQuit();
 
     void handleComputerStateChanged(NvComputer* computer);
+
+    void handlePairingTaskCompleted(NvComputer* computer, QString error, bool silentAutoPair);
 
     void handleMdnsServiceResolved(MdnsPendingComputer* computer, QVector<QHostAddress>& addresses);
 
@@ -305,6 +307,8 @@ private:
     QMap<QString, QString> m_CoordHostToDeviceId;
     QMap<QString, QString> m_CoordUuidToDeviceId;
     QSet<QString> m_CoordPairInProgress;
+    QSet<QString> m_InteractivePairWaiters;
+    QHash<QString, qint64> m_CoordPairLastAttemptMs;
     QString m_CoordAuthToken;
     QString m_CoordAuthCacheKey;
     bool m_CoordSyncInProgress;
