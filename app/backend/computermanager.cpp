@@ -862,9 +862,9 @@ signals:
 private:
     void run()
     {
-        // Background coordination auto-pair uses a bounded 90s timeout so a stalled
-        // handshake won't hang infinitely while still giving Sunshine/agent ample time.
-        const int getServerCertTimeoutMs = m_SilentAutoPair ? 90000 : 0;
+        // Coordination pairing always uses a bounded timeout so an abandoned or stalled
+        // handshake can never lock m_CoordPairInProgress indefinitely.
+        const int getServerCertTimeoutMs = m_SilentAutoPair ? 90000 : (m_Allow409Retry ? 60000 : 0);
         const int maxAttempts = m_Allow409Retry ? 3 : 1;
 
         for (int attempt = 0; attempt < maxAttempts; ++attempt) {
@@ -950,6 +950,8 @@ void ComputerManager::handlePairingTaskCompleted(NvComputer* computer, QString e
         QWriteLocker lock(&m_Lock);
         if (!computerUuid.isEmpty()) {
             m_CoordPairInProgress.remove(computerUuid);
+            m_InFlightCoordPin.remove(computerUuid);
+            m_InFlightCoordStartedMs.remove(computerUuid);
             if (m_InteractivePairWaiters.remove(computerUuid)) {
                 notifyUi = true;
             }
@@ -987,20 +989,49 @@ void ComputerManager::pairHost(NvComputer* computer, QString pin, bool silentAut
     }
 
     QString coordDeviceIdForManualAutoPair;
+    QString retriggerCoordDeviceId;
+    QString retriggerCoordPin;
+    bool attachedToInFlight = false;
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     if (!silentAutoPair) {
         // If a pairing attempt (auto-pair or previous click) is ALREADY open on Sunshine for
         // this host, do not open a second colliding GET /pair (which causes Sunshine HTTP 409).
-        // Attach the interactive dialog to the in-flight pairing attempt instead.
+        // Attach the interactive dialog to the in-flight pairing attempt instead, and if it has
+        // been waiting for >= 5s, re-queue its PIN with coord-server so the host agent can approve it.
         QWriteLocker lock(&m_Lock);
         if (m_CoordPairInProgress.contains(uuid)) {
             qInfo() << "Attaching interactive pair click to in-flight pairing attempt for" << computer->name;
             m_InteractivePairWaiters.insert(uuid);
-            return;
+            attachedToInFlight = true;
+            if (m_Prefs->enableCoordination) {
+                const qint64 startedMs = m_InFlightCoordStartedMs.value(uuid, 0);
+                const QString existingPin = m_InFlightCoordPin.value(uuid);
+                if (!existingPin.isEmpty() && (startedMs == 0 || (nowMs - startedMs) >= 5000)) {
+                    retriggerCoordDeviceId = coordDeviceIdForComputer(computer);
+                    retriggerCoordPin = existingPin;
+                    m_InFlightCoordStartedMs.insert(uuid, nowMs);
+                }
+            }
+        } else {
+            m_CoordPairInProgress.insert(uuid);
+            m_InFlightCoordPin.insert(uuid, pin);
+            m_InFlightCoordStartedMs.insert(uuid, nowMs);
+            if (m_Prefs->enableCoordination) {
+                coordDeviceIdForManualAutoPair = coordDeviceIdForComputer(computer);
+            }
         }
-        m_CoordPairInProgress.insert(uuid);
-        if (m_Prefs->enableCoordination) {
-            coordDeviceIdForManualAutoPair = coordDeviceIdForComputer(computer);
+    } else {
+        QWriteLocker lock(&m_Lock);
+        m_InFlightCoordPin.insert(uuid, pin);
+        m_InFlightCoordStartedMs.insert(uuid, nowMs);
+    }
+
+    if (attachedToInFlight) {
+        if (!retriggerCoordDeviceId.isEmpty() && !retriggerCoordPin.isEmpty()) {
+            qInfo() << "Re-queueing in-flight coordination pair request for" << computer->name;
+            scheduleCoordinationPairRequest(uuid, retriggerCoordDeviceId, retriggerCoordPin, 100);
         }
+        return;
     }
 
     const bool enable409Retry = allowCoord409Retry || !coordDeviceIdForManualAutoPair.isEmpty();
@@ -1863,6 +1894,8 @@ void ComputerManager::removeKnownHostLocked(NvComputer* computer,
     *outPollingEntry = m_PollEntries.take(computer->uuid);
     m_KnownHosts.remove(computer->uuid);
     m_CoordPairInProgress.remove(computer->uuid);
+    m_InFlightCoordPin.remove(computer->uuid);
+    m_InFlightCoordStartedMs.remove(computer->uuid);
     m_InteractivePairWaiters.remove(computer->uuid);
     m_CoordPairLastAttemptMs.remove(computer->uuid);
 }
@@ -2133,6 +2166,8 @@ void ComputerManager::scheduleCoordinationPairRequest(const QString& computerUui
             }
             if (!error.isEmpty()) {
                 qWarning() << "Failed to queue coordination pair request for" << computerUuid << ":" << error;
+            } else {
+                qInfo() << "Queued coordination pair request for" << computerUuid;
             }
         });
         QThreadPool::globalInstance()->start(task);

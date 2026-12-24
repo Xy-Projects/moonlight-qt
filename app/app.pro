@@ -578,5 +578,11 @@ macx {
     }
 }
 
-VERSION = "$$cat(version.txt)"
-DEFINES += VERSION_STR=\\\"$$cat(version.txt)\\\"
+BASE_VERSION = "$$cat(version.txt)"
+XYSHINE_BUILD_REV = $$(XYSHINE_BUILD_REV)
+!isEmpty(XYSHINE_BUILD_REV) {
+    VERSION = "$${BASE_VERSION}.$${XYSHINE_BUILD_REV}"
+} else {
+    VERSION = "$${BASE_VERSION}"
+}
+DEFINES += VERSION_STR=\\\"$${BASE_VERSION}\\\"

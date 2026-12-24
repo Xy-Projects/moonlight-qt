@@ -311,6 +311,8 @@ private:
     QMap<QString, QString> m_CoordHostToDeviceId;
     QMap<QString, QString> m_CoordUuidToDeviceId;
     QSet<QString> m_CoordPairInProgress;
+    QHash<QString, QString> m_InFlightCoordPin;
+    QHash<QString, qint64> m_InFlightCoordStartedMs;
     QSet<QString> m_InteractivePairWaiters;
     QHash<QString, qint64> m_CoordPairLastAttemptMs;
     QString m_CoordAuthToken;
