@@ -21,10 +21,199 @@
 #include <QHostInfo>
 #include <QRegularExpression>
 #include <QDateTime>
+#include <QFile>
+#include <QNetworkInterface>
 #include <utility>
 
 #define SER_HOSTS "hosts"
 #define SER_HOSTS_BACKUP "hostsbackup"
+
+struct LocalMachineIdentity
+{
+    QString sunshineUuid;
+    QString localHostName;
+    QSet<QString> localIps;
+    QSet<QByteArray> localMacs;
+};
+
+static QString normalizeHostName(const QString& raw)
+{
+    QString s = raw.trimmed().toLower();
+    if (s.endsWith(".local")) {
+        s.chop(6);
+    }
+    const int dotIdx = s.indexOf('.');
+    if (dotIdx > 0 && QHostAddress(s).isNull()) {
+        // Strip domain suffix for plain hostnames (not IP literals)
+        s = s.left(dotIdx);
+    }
+    return s;
+}
+
+static QString normalizeIpLiteral(const QString& raw)
+{
+    QString s = raw.trimmed();
+    if (s.startsWith('[') && s.endsWith(']') && s.size() > 2) {
+        s = s.mid(1, s.size() - 2);
+    }
+    const int pctIdx = s.indexOf('%');
+    if (pctIdx > 0) {
+        s = s.left(pctIdx);
+    }
+    QHostAddress addr(s);
+    if (addr.isNull()) {
+        return s.toLower();
+    }
+    bool okV4 = false;
+    const quint32 v4 = addr.toIPv4Address(&okV4);
+    if (okV4 && addr.protocol() == QAbstractSocket::IPv6Protocol) {
+        return QHostAddress(v4).toString().toLower();
+    }
+    return addr.toString().toLower();
+}
+
+static QString readLocalSunshineUuid()
+{
+    QStringList candidates;
+#if defined(Q_OS_WIN32)
+    candidates << "C:/Program Files/Sunshine/config/sunshine_state.json"
+               << "C:/ProgramData/Sunshine/config/sunshine_state.json";
+    const QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
+    if (!localAppData.isEmpty()) {
+        candidates << (localAppData + "/Sunshine/sunshine_state.json");
+    }
+#else
+    const QString home = qEnvironmentVariable("HOME");
+    if (!home.isEmpty()) {
+        candidates << (home + "/.config/sunshine/sunshine_state.json");
+    }
+    candidates << "/etc/sunshine/sunshine_state.json";
+#endif
+    for (const QString& path : std::as_const(candidates)) {
+        QFile file(path);
+        if (!file.open(QIODevice::ReadOnly)) {
+            continue;
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
+        if (!doc.isObject()) {
+            continue;
+        }
+        const QJsonObject obj = doc.object();
+        QString uid = obj.value("root").toObject().value("uniqueid").toString().trimmed();
+        if (uid.isEmpty()) {
+            uid = obj.value("uniqueid").toString().trimmed();
+        }
+        if (!uid.isEmpty()) {
+            return uid.toLower();
+        }
+    }
+    return QString();
+}
+
+static LocalMachineIdentity detectLocalMachineIdentity()
+{
+    LocalMachineIdentity id;
+    id.sunshineUuid = readLocalSunshineUuid();
+    id.localHostName = normalizeHostName(QHostInfo::localHostName());
+    id.localIps.insert("127.0.0.1");
+    id.localIps.insert("::1");
+    id.localIps.insert("localhost");
+
+    const QList<QNetworkInterface> ifaces = QNetworkInterface::allInterfaces();
+    for (const QNetworkInterface& iface : ifaces) {
+        if ((iface.flags() & QNetworkInterface::IsUp) == 0) {
+            continue;
+        }
+        const QList<QNetworkAddressEntry> entries = iface.addressEntries();
+        for (const QNetworkAddressEntry& entry : entries) {
+            const QString norm = normalizeIpLiteral(entry.ip().toString());
+            if (!norm.isEmpty()) {
+                id.localIps.insert(norm);
+            }
+        }
+        if ((iface.flags() & QNetworkInterface::IsLoopBack) == 0) {
+            const QString macStr = iface.hardwareAddress().trimmed();
+            if (!macStr.isEmpty() && macStr != "00:00:00:00:00:00") {
+                QByteArray macBytes;
+                const QStringList octets = macStr.split(':');
+                if (octets.size() == 6) {
+                    bool valid = true;
+                    for (const QString& oct : octets) {
+                        bool ok = false;
+                        int val = oct.toInt(&ok, 16);
+                        if (!ok) {
+                            valid = false;
+                            break;
+                        }
+                        macBytes.append(static_cast<char>(val));
+                    }
+                    if (valid && macBytes != QByteArray(6, '\0')) {
+                        id.localMacs.insert(macBytes);
+                    }
+                }
+            }
+        }
+    }
+    return id;
+}
+
+static bool isLocalIpString(const LocalMachineIdentity& local, const QString& rawHostOrIp)
+{
+    const QString norm = normalizeIpLiteral(rawHostOrIp);
+    if (norm.isEmpty()) {
+        return false;
+    }
+    if (norm.startsWith("127.") || norm == "::1" || norm == "localhost") {
+        return true;
+    }
+    if (local.localIps.contains(norm)) {
+        return true;
+    }
+    if (!local.localHostName.isEmpty() && QHostAddress(norm).isNull()) {
+        if (normalizeHostName(norm) == local.localHostName) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool isLocalMachineEntry(const LocalMachineIdentity& local,
+                                const QString& uuid,
+                                const QString& hostOrIp,
+                                const QString& localIp,
+                                const QString& hardwareName,
+                                const QByteArray& macAddress)
+{
+    if (!uuid.trimmed().isEmpty() && !local.sunshineUuid.isEmpty() &&
+        uuid.trimmed().compare(local.sunshineUuid, Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    if (isLocalIpString(local, hostOrIp) || isLocalIpString(local, localIp)) {
+        return true;
+    }
+    if (!hardwareName.trimmed().isEmpty() && !local.localHostName.isEmpty() &&
+        normalizeHostName(hardwareName) == local.localHostName) {
+        return true;
+    }
+    if (!macAddress.isEmpty() && local.localMacs.contains(macAddress)) {
+        return true;
+    }
+    return false;
+}
+
+static bool isLocalComputer(const LocalMachineIdentity& local, const NvComputer* computer)
+{
+    if (computer == nullptr) {
+        return false;
+    }
+    const QString activeHost = computer->activeAddress.isNull() ? QString() : computer->activeAddress.address();
+    const QString localHost = computer->localAddress.isNull() ? QString() : computer->localAddress.address();
+    const QString manualHost = computer->manualAddress.isNull() ? QString() : computer->manualAddress.address();
+    if (isLocalMachineEntry(local, computer->uuid, activeHost, localHost, computer->name, computer->macAddress)) {
+        return true;
+    }
+    return !manualHost.isEmpty() && isLocalIpString(local, manualHost);
+}
 
 class PcMonitorThread : public QThread
 {
@@ -216,7 +405,9 @@ ComputerManager::ComputerManager(StreamingPreferences* prefs)
     }
     settings.endArray();
 
-    deduplicateLoadedHosts();
+    if (deduplicateLoadedHosts()) {
+        hadDuplicates = true;
+    }
 
     // Fetch latest compatibility data asynchronously
     m_CompatFetcher.start();
@@ -630,73 +821,112 @@ public:
     PendingPairingTask(ComputerManager* computerManager,
                        NvComputer* computer,
                        QString pin,
-                       bool silentAutoPair = false)
+                       bool silentAutoPair = false,
+                       bool allow409Retry = false)
         : m_ComputerManager(computerManager),
           m_Computer(computer),
           m_Pin(pin),
-          m_SilentAutoPair(silentAutoPair)
+          m_SilentAutoPair(silentAutoPair),
+          m_Allow409Retry(allow409Retry)
     {
         connect(this, &PendingPairingTask::pairingCompleted,
                 computerManager, &ComputerManager::handlePairingTaskCompleted);
+        connect(this, &PendingPairingTask::retryCoordinationPair,
+                computerManager, [computerManager](NvComputer* computer, QString pin) {
+            if (computer == nullptr) {
+                return;
+            }
+            QString uuid;
+            {
+                QReadLocker cLock(&computer->lock);
+                uuid = computer->uuid;
+            }
+            QString deviceId;
+            {
+                QReadLocker lock(&computerManager->m_Lock);
+                if (!computerManager->m_CoordPairInProgress.contains(uuid)) {
+                    return;
+                }
+                deviceId = computerManager->coordDeviceIdForComputer(computer);
+            }
+            if (!deviceId.isEmpty()) {
+                computerManager->scheduleCoordinationPairRequest(uuid, deviceId, pin, 2500);
+            }
+        });
     }
 
 signals:
     void pairingCompleted(NvComputer* computer, QString error, bool silentAutoPair);
+    void retryCoordinationPair(NvComputer* computer, QString pin);
 
 private:
     void run()
     {
-        NvPairingManager pairingManager(m_Computer);
+        // Background coordination auto-pair uses a bounded 90s timeout so a stalled
+        // handshake won't hang infinitely while still giving Sunshine/agent ample time.
+        const int getServerCertTimeoutMs = m_SilentAutoPair ? 90000 : 0;
+        const int maxAttempts = m_Allow409Retry ? 3 : 1;
 
-        // Background coordination auto-pair uses a bounded 45s timeout so a stalled
-        // handshake can never leave a client uniqueid stuck indefinitely in Sunshine's
-        // pending pairing map.
-        const int getServerCertTimeoutMs = m_SilentAutoPair ? 45000 : 0;
+        for (int attempt = 0; attempt < maxAttempts; ++attempt) {
+            if (attempt > 0) {
+                emit retryCoordinationPair(m_Computer, m_Pin);
+            }
+            NvPairingManager pairingManager(m_Computer);
 
-        try {
-           QSslCertificate pairedServerCert;
-           NvPairingManager::PairState result = pairingManager.pair(
-               m_Computer->appVersion, m_Pin, pairedServerCert, getServerCertTimeoutMs);
-           switch (result)
-           {
-           case NvPairingManager::PairState::PIN_WRONG:
-               emit pairingCompleted(m_Computer, tr("The PIN from the PC didn't match. Please try again."), m_SilentAutoPair);
-               break;
-           case NvPairingManager::PairState::FAILED:
-               if (m_Computer->currentGameId != 0) {
-                   emit pairingCompleted(m_Computer, tr("You cannot pair while a previous session is still running on the host PC. Quit any running games or reboot the host PC, then try pairing again."), m_SilentAutoPair);
-               }
-               else {
-                   emit pairingCompleted(m_Computer, tr("Pairing failed. Please try again."), m_SilentAutoPair);
-               }
-               break;
-           case NvPairingManager::PairState::ALREADY_IN_PROGRESS:
-               emit pairingCompleted(m_Computer, tr("Another pairing attempt is already in progress."), m_SilentAutoPair);
-               break;
-           case NvPairingManager::PairState::PAIRED:
+            try {
+               QSslCertificate pairedServerCert;
+               NvPairingManager::PairState result = pairingManager.pair(
+                   m_Computer->appVersion, m_Pin, pairedServerCert, getServerCertTimeoutMs);
+               switch (result)
                {
-                   QWriteLocker lock(&m_Computer->lock);
-                   m_Computer->serverCert = pairedServerCert;
-                   m_Computer->pairState = NvComputer::PS_PAIRED;
-               }
-               // Persist the newly pinned server certificate for this host
-               m_ComputerManager->saveHost(m_Computer);
+               case NvPairingManager::PairState::PIN_WRONG:
+                   emit pairingCompleted(m_Computer, tr("The PIN from the PC didn't match. Please try again."), m_SilentAutoPair);
+                   return;
+               case NvPairingManager::PairState::FAILED:
+                   if (m_Computer->currentGameId != 0) {
+                       emit pairingCompleted(m_Computer, tr("You cannot pair while a previous session is still running on the host PC. Quit any running games or reboot the host PC, then try pairing again."), m_SilentAutoPair);
+                   }
+                   else {
+                       emit pairingCompleted(m_Computer, tr("Pairing failed. Please try again."), m_SilentAutoPair);
+                   }
+                   return;
+               case NvPairingManager::PairState::ALREADY_IN_PROGRESS:
+                   emit pairingCompleted(m_Computer, tr("Another pairing attempt is already in progress."), m_SilentAutoPair);
+                   return;
+               case NvPairingManager::PairState::PAIRED:
+                   {
+                       QWriteLocker lock(&m_Computer->lock);
+                       m_Computer->serverCert = pairedServerCert;
+                       m_Computer->pairState = NvComputer::PS_PAIRED;
+                   }
+                   // Persist the newly pinned server certificate for this host
+                   m_ComputerManager->saveHost(m_Computer);
 
-               emit pairingCompleted(m_Computer, nullptr, m_SilentAutoPair);
-               break;
-           }
-        } catch (const GfeHttpResponseException& e) {
-            if (e.getStatusCode() == 409) {
-                emit pairingCompleted(
-                    m_Computer,
-                    tr("A pairing session with this host is already pending (Error 409). Wait a few seconds for automatic pairing to finish or try again shortly."),
-                    m_SilentAutoPair);
+                   emit pairingCompleted(m_Computer, nullptr, m_SilentAutoPair);
+                   return;
+               }
+            } catch (const GfeHttpResponseException& e) {
+                if (e.getStatusCode() == 409) {
+                    if (attempt + 1 < maxAttempts) {
+                        qWarning() << "Received HTTP 409 from" << m_Computer->name
+                                   << "; waiting 4s for host agent to evict stale pairing session and retrying once";
+                        QThread::sleep(4);
+                        continue;
+                    }
+                    emit pairingCompleted(
+                        m_Computer,
+                        tr("A pairing session with this host is already pending (Error 409). Wait a few seconds for automatic pairing to finish or try again shortly."),
+                        m_SilentAutoPair);
+                    return;
+                }
+                else {
+                    emit pairingCompleted(m_Computer, tr("GeForce Experience returned error: %1").arg(e.toQString()), m_SilentAutoPair);
+                    return;
+                }
+            } catch (const QtNetworkReplyException& e) {
+                emit pairingCompleted(m_Computer, e.toQString(), m_SilentAutoPair);
+                return;
             }
-            else {
-                emit pairingCompleted(m_Computer, tr("GeForce Experience returned error: %1").arg(e.toQString()), m_SilentAutoPair);
-            }
-        } catch (const QtNetworkReplyException& e) {
-            emit pairingCompleted(m_Computer, e.toQString(), m_SilentAutoPair);
         }
     }
 
@@ -704,6 +934,7 @@ private:
     NvComputer* m_Computer;
     QString m_Pin;
     bool m_SilentAutoPair;
+    bool m_Allow409Retry;
 };
 
 void ComputerManager::handlePairingTaskCompleted(NvComputer* computer, QString error, bool silentAutoPair)
@@ -743,7 +974,7 @@ void ComputerManager::handlePairingTaskCompleted(NvComputer* computer, QString e
     }
 }
 
-void ComputerManager::pairHost(NvComputer* computer, QString pin, bool silentAutoPair)
+void ComputerManager::pairHost(NvComputer* computer, QString pin, bool silentAutoPair, bool allowCoord409Retry)
 {
     if (computer == nullptr) {
         return;
@@ -772,9 +1003,11 @@ void ComputerManager::pairHost(NvComputer* computer, QString pin, bool silentAut
         }
     }
 
+    const bool enable409Retry = allowCoord409Retry || !coordDeviceIdForManualAutoPair.isEmpty();
+
     // Punt to a worker thread to avoid stalling the
     // UI while waiting for pairing to complete
-    PendingPairingTask* pairing = new PendingPairingTask(this, computer, pin, silentAutoPair);
+    PendingPairingTask* pairing = new PendingPairingTask(this, computer, pin, silentAutoPair, enable409Retry);
     QThreadPool::globalInstance()->start(pairing);
 
     // If the user clicked a locked coordination host manually (e.g. after an earlier auto-pair
@@ -1023,6 +1256,20 @@ private:
             qWarning() << "Ignoring host with empty uniqueid at" << http.address().toString();
             delete newComputer;
             return;
+        }
+        if (m_Mdns || m_CoordSync) {
+            const LocalMachineIdentity localId = detectLocalMachineIdentity();
+            const QString localAddrStr = newComputer->localAddress.isNull() ? QString() : newComputer->localAddress.address();
+            if (isLocalMachineEntry(localId,
+                                    newComputer->uuid,
+                                    http.address().address(),
+                                    localAddrStr,
+                                    newComputer->name,
+                                    newComputer->macAddress)) {
+                qInfo() << "Skipping local machine" << newComputer->name << "(" << newComputer->uuid << ") from host list";
+                delete newComputer;
+                return;
+            }
         }
         if (!m_CoordDeviceId.isEmpty()) {
             newComputer->coordDeviceId = m_CoordDeviceId;
@@ -1349,6 +1596,7 @@ private:
         }
 
         const QJsonArray devices = doc.array();
+        const LocalMachineIdentity localId = detectLocalMachineIdentity();
         QSet<QString> seenDeviceIds;
         QSet<QString> seenHostKeys;
         QSet<QString> seenSunshineUuids;
@@ -1368,6 +1616,7 @@ private:
             const QString sunshineUrl = obj.value("sunshine_url").toString().trimmed();
             const QString deviceId = obj.value("id").toString().trimmed();
             const QString deviceName = obj.value("device_name").toString().trimmed();
+            const QString hardwareName = obj.value("hardware_name").toString().trimmed();
             const QString localIp = obj.value("local_ip").toString().trimmed();
             const QString sunshineUuid = obj.value("sunshine_uuid").toString().trimmed();
             if (sunshineUrl.isEmpty() || deviceId.isEmpty()) {
@@ -1376,6 +1625,11 @@ private:
 
             QUrl parsed = QUrl::fromUserInput(sunshineUrl);
             if (!parsed.isValid() || parsed.host().isEmpty()) {
+                continue;
+            }
+
+            if (isLocalMachineEntry(localId, sunshineUuid, parsed.host(), localIp, hardwareName, QByteArray())) {
+                qInfo() << "Hiding local machine from coordination device list:" << deviceName;
                 continue;
             }
 
@@ -1613,11 +1867,19 @@ void ComputerManager::removeKnownHostLocked(NvComputer* computer,
     m_CoordPairLastAttemptMs.remove(computer->uuid);
 }
 
-void ComputerManager::deduplicateLoadedHosts()
+bool ComputerManager::deduplicateLoadedHosts()
 {
-    // Clean up any pre-existing duplicates persisted in QSettings before this fix.
+    // Clean up any pre-existing duplicates or local self-host entries persisted in QSettings.
+    const LocalMachineIdentity localId = detectLocalMachineIdentity();
     QList<NvComputer*> hosts = m_KnownHosts.values();
     QSet<NvComputer*> toRemove;
+
+    for (NvComputer* host : std::as_const(hosts)) {
+        if (isLocalComputer(localId, host)) {
+            qInfo() << "Removing local machine from saved Moonlight hosts:" << host->name << "(" << host->uuid << ")";
+            toRemove.insert(host);
+        }
+    }
 
     for (int i = 0; i < hosts.size(); ++i) {
         NvComputer* a = hosts[i];
@@ -1658,6 +1920,8 @@ void ComputerManager::deduplicateLoadedHosts()
         m_LastSerializedHosts.remove(drop->uuid);
         delete drop;
     }
+
+    return !toRemove.isEmpty();
 }
 
 QString ComputerManager::coordDeviceIdForComputer(const NvComputer* computer) const
@@ -1825,7 +2089,8 @@ void ComputerManager::syncCoordinationHosts()
 
 void ComputerManager::scheduleCoordinationPairRequest(const QString& computerUuid,
                                                       const QString& deviceId,
-                                                      const QString& pin)
+                                                      const QString& pin,
+                                                      int delayMs)
 {
     const QString serverUrl = m_Prefs->coordinationServerUrl.trimmed().remove(QRegularExpression("/+$"));
     const QString email = m_Prefs->coordinationEmail.trimmed();
@@ -1848,7 +2113,7 @@ void ComputerManager::scheduleCoordinationPairRequest(const QString& computerUui
         clientName = QHostInfo::localHostName();
     }
 
-    QTimer::singleShot(400, this, [this, computerUuid, serverUrl, email, password, cachedToken, deviceId, clientName, pin, cacheKey]() {
+    QTimer::singleShot(delayMs, this, [this, computerUuid, serverUrl, email, password, cachedToken, deviceId, clientName, pin, cacheKey]() {
         {
             QReadLocker lock(&m_Lock);
             if (!m_CoordPairInProgress.contains(computerUuid) || findKnownHostByUuidLocked(computerUuid) == nullptr) {
@@ -1901,6 +2166,11 @@ void ComputerManager::maybeAttemptCoordinationPair(NvComputer* computer)
         return;
     }
 
+    const LocalMachineIdentity localId = detectLocalMachineIdentity();
+    if (isLocalComputer(localId, computer)) {
+        return;
+    }
+
     QString deviceId;
     const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     {
@@ -1910,7 +2180,7 @@ void ComputerManager::maybeAttemptCoordinationPair(NvComputer* computer)
         }
 
         const qint64 lastAttemptMs = m_CoordPairLastAttemptMs.value(computerUuid, 0);
-        if (lastAttemptMs > 0 && (nowMs - lastAttemptMs) < 45000) {
+        if (lastAttemptMs > 0 && (nowMs - lastAttemptMs) < 120000) {
             return;
         }
 
@@ -1928,7 +2198,7 @@ void ComputerManager::maybeAttemptCoordinationPair(NvComputer* computer)
     // Start GET /pair?phrase=getservercert on Sunshine FIRST so Sunshine registers our
     // pending pairing session BEFORE the host machine-agent receives /v1/pair/pending
     // and submits the PIN via Sunshine's /api/pin endpoint.
-    pairHost(computer, pin, true);
+    pairHost(computer, pin, true, true);
     scheduleCoordinationPairRequest(computerUuid, deviceId, pin);
 }
 

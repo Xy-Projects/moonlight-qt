@@ -239,7 +239,7 @@ public:
 
     QString generatePinString();
 
-    void pairHost(NvComputer* computer, QString pin, bool silentAutoPair = false);
+    void pairHost(NvComputer* computer, QString pin, bool silentAutoPair = false, bool allowCoord409Retry = false);
 
     void quitRunningApp(NvComputer* computer);
 
@@ -284,12 +284,13 @@ private:
     void maybeAttemptCoordinationPair(NvComputer* computer);
     void scheduleCoordinationPairRequest(const QString& computerUuid,
                                          const QString& deviceId,
-                                         const QString& pin);
+                                         const QString& pin,
+                                         int delayMs = 400);
     QString coordDeviceIdForComputer(const NvComputer* computer) const;
     NvComputer* findKnownHostByUuidLocked(const QString& uuid) const;
     NvComputer* findDuplicateHostLocked(const NvComputer* candidate, const QString& coordDeviceId) const;
     void removeKnownHostLocked(NvComputer* computer, ComputerPollingEntry** outPollingEntry);
-    void deduplicateLoadedHosts();
+    bool deduplicateLoadedHosts();
     static QString coordHostKey(const QString& host, quint16 port);
     static QString normalizedUuidKey(const QString& uuid);
 
