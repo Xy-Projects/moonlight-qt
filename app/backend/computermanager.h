@@ -282,6 +282,9 @@ private:
 
     void startPollingComputer(NvComputer* computer);
     void maybeAttemptCoordinationPair(NvComputer* computer);
+    void scheduleCoordinationPairRequest(const QString& computerUuid,
+                                         const QString& deviceId,
+                                         const QString& pin);
     QString coordDeviceIdForComputer(const NvComputer* computer) const;
     NvComputer* findKnownHostByUuidLocked(const QString& uuid) const;
     NvComputer* findDuplicateHostLocked(const NvComputer* candidate, const QString& coordDeviceId) const;
